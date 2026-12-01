@@ -276,4 +276,3 @@ dependencies:
       - widgetsnbextension==4.0.13
       - xxhash==3.5.0
       - yarl==1.18.3
-prefix: /home/phamanh/anaconda3/envs/projektarbeit

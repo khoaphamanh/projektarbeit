@@ -1,315 +1,227 @@
-from llm import LLM
-import optuna
-import os
-from sklearn.model_selection import StratifiedKFold
+"""Stratified k-fold cross-validation and Optuna hyperparameter search for the LLM."""
+
+from dataclasses import replace
+from pathlib import Path
+
 import numpy as np
-import argparse
+import optuna
+from optuna.trial import TrialState
+from sklearn.model_selection import StratifiedKFold
 
-# Set environment variable before torch is imported
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
+from data.preprocessing import DataConfig, DataPreprocessing
+
+from .llm import LLM, TrainConfig
 
 
-class CrossValidation(LLM):
-    def __init__(self, name_data, seed):
-        super().__init__(name_data, seed)
+def suggest_hyperparameters(trial: optuna.Trial, name_data: str) -> dict:
+    """Sample one configuration from the search space.
 
-        # hpo directory
-        self.path_hpo_directory = os.path.join(self.path_models_directory, "hpo")
-        self.path_hpo_name_data_directory = os.path.join(
-            self.path_hpo_directory, name_data
-        )
-        os.makedirs(self.path_hpo_name_data_directory, exist_ok=True)
+    Names, ranges and order must stay fixed so that stored studies can be resumed.
+
+    Args:
+        trial: Current Optuna trial.
+        name_data: ``"HST"`` or ``"TEP"``.
+
+    Returns:
+        The sampled hyperparameters.
+    """
+    params = {
+        "lora_r": trial.suggest_int("lora_r", low=4, high=256, step=1),
+        "lora_alpha": trial.suggest_int("lora_alpha", low=4, high=128, step=1),
+        "lora_dropout": trial.suggest_float("lora_dropout", low=0.05, high=1, step=0.01),
+        "normalize": trial.suggest_categorical("normalize", choices=[True, False]),
+        "learning_rate": trial.suggest_float("learning_rate", low=1e-5, high=1e-2, step=1e-5),
+    }
+    # TEP has no meaningful feature names, so they are only searched on HST
+    if name_data == "HST":
+        params["name_feature"] = trial.suggest_categorical("name_feature", choices=[True, False])
+    return params
+
+
+def apply_hyperparameters(
+    params: dict, data_cfg: DataConfig, train_cfg: TrainConfig
+) -> tuple[DataConfig, TrainConfig]:
+    """Copy tuned hyperparameters into the base configurations.
+
+    Args:
+        params: Hyperparameters from :func:`suggest_hyperparameters` or a stored trial.
+        data_cfg: Base data options.
+        train_cfg: Base training options.
+
+    Returns:
+        The updated ``(data_cfg, train_cfg)``.
+    """
+    data_cfg = replace(
+        data_cfg,
+        normalize=params["normalize"],
+        name_feature=params.get("name_feature", False),
+    )
+    train_cfg = replace(
+        train_cfg,
+        lora_r=params["lora_r"],
+        lora_alpha=params["lora_alpha"],
+        lora_dropout=params["lora_dropout"],
+        learning_rate=params["learning_rate"],
+    )
+    return data_cfg, train_cfg
+
+
+class CrossValidation:
+    """Tune the LLM with Optuna, scoring each trial by k-fold cross-validation.
+
+    The objective is the mean validation loss over the folds. The study is
+    stored in SQLite, so an interrupted search resumes where it stopped.
+
+    Args:
+        llm: Model wrapper trained on every fold.
+        data: Loader of the dataset.
+        data_cfg: Base data options; ``normalize`` and ``name_feature`` are tuned.
+        train_cfg: Base training options; LoRA parameters and learning rate are tuned.
+        n_splits: Number of folds.
+        hpo_dir: Directory of ``hpo.db`` and the exported trials CSV.
+        seed: Seed of the fold split and the sampler.
+    """
+
+    def __init__(
+        self,
+        llm: LLM,
+        data: DataPreprocessing,
+        data_cfg: DataConfig,
+        train_cfg: TrainConfig,
+        n_splits: int,
+        hpo_dir: Path,
+        seed: int = 1998,
+    ):
+        self.llm = llm
+        self.data = data
+        self.data_cfg = data_cfg
+        self.train_cfg = train_cfg
+        self.n_splits = n_splits
+        self.seed = seed
+
+        self.hpo_dir = Path(hpo_dir)
+        self.hpo_dir.mkdir(parents=True, exist_ok=True)
+        self.study_name = f"hpo_{llm.name_data}"
+        self.storage = f"sqlite:///{self.hpo_dir / 'hpo.db'}"
+        self.path_csv = self.hpo_dir / f"hpo_{llm.name_data}.csv"
 
     def cv(
         self,
-        lora_r=8,
-        lora_alpha=32,
-        lora_dropout=0.1,
-        extracted_label=None,
-        normalize=False,
-        downsampling_n_instances=None,
-        downsampling_n_instances_train=None,
-        downsampling_n_instances_test=None,
-        name_feature=False,
-        save_data=False,
-        quantized=False,
-        batch_size=1,
-        gradient_accumulation_steps=1,
-        learning_rate=0.0001,
-        max_new_tokens=5,
-        save_model=False,
-        epochs=10,
-        trial=None,
-        n_splits=None,
-        hpo=False,
-    ):
+        data_cfg: DataConfig,
+        train_cfg: TrainConfig,
+        trial: optuna.Trial | None = None,
+    ) -> tuple[float, float]:
+        """Cross-validate one configuration on the train set.
+
+        Args:
+            data_cfg: Data options.
+            train_cfg: Training options.
+            trial: Optuna trial used for pruning, if any.
+
+        Returns:
+            Mean validation ``(loss, accuracy)`` over the folds.
         """
-        cross validation
-        """
-        train_val_datasets, test_datasets = self.load_data_llm(
-            extracted_label=extracted_label,
-            normalize=normalize,
-            downsampling_n_instances=downsampling_n_instances,
-            downsampling_n_instances_train=downsampling_n_instances_train,
-            downsampling_n_instances_test=downsampling_n_instances_test,
-            name_feature=name_feature,
-            save_data=save_data,
-        )
+        train_val, _ = self.data.load_data(data_cfg)
+        answers = np.array(train_val["answer"])
+        skf = StratifiedKFold(n_splits=self.n_splits, shuffle=True, random_state=self.seed)
 
-        # use stratifiedKFold
-        answer = np.array(train_val_datasets["answer"])
-        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=self.seed)
-
-        # list to calculate performance each trial
-        list_loss_val = []
-        list_accuracy_val = []
-
+        losses, accuracies = [], []
         for index_split, (train_idx, val_idx) in enumerate(
-            skf.split(np.zeros(len(answer)), answer)
+            skf.split(np.zeros(len(answers)), answers)
         ):
-
-            # indexing the split indices
-            train_datasets = train_val_datasets.select(train_idx)
-            val_datasets = train_val_datasets.select(val_idx)
-
-            # run classification
-            metrics_val = self.run_classification(
-                train_datasets=train_datasets,
-                test_datasets=val_datasets,
-                lora_r=lora_r,
-                lora_alpha=lora_alpha,
-                lora_dropout=lora_dropout,
-                extracted_label=extracted_label,
-                normalize=normalize,
-                downsampling_n_instances=downsampling_n_instances,
-                downsampling_n_instances_train=downsampling_n_instances_train,
-                downsampling_n_instances_test=downsampling_n_instances_test,
-                name_feature=name_feature,
-                save_data=save_data,
-                quantized=quantized,
-                batch_size=batch_size,
-                gradient_accumulation_steps=gradient_accumulation_steps,
-                learning_rate=learning_rate,
-                max_new_tokens=max_new_tokens,
-                save_model=save_model,
-                epochs=epochs,
+            metrics = self.llm.run_classification(
+                train_dataset=train_val.select(train_idx),
+                test_dataset=train_val.select(val_idx),
+                cfg=train_cfg,
+                data_cfg=data_cfg,
                 trial=trial,
-                n_splits=n_splits,
                 index_split=index_split,
-                hpo=hpo,
+                n_splits=self.n_splits,
+            )
+            losses.append(metrics["loss"])
+            accuracies.append(metrics["accuracy"])
+
+            prefix = f"Trial {trial.number} - " if trial is not None else ""
+            print(
+                f"{prefix}Split {index_split} - Loss val: {metrics['loss']:.4f}"
+                f" - Accuracy val: {metrics['accuracy']:.4f}"
             )
 
-            # append to lists
-            loss = metrics_val["loss"]
-            accuracy = metrics_val["accuracy"]
-            list_loss_val.append(loss)
-            list_accuracy_val.append(accuracy)
+        return float(np.mean(losses)), float(np.mean(accuracies))
 
-            # print out the metrics
-            if trial is not None:
-                print(
-                    f"Trial {trial.number} - Split {index_split} - Loss val: {loss:.4f} - Accuracy val: {accuracy:.4f}"
-                )
+    def objective(self, trial: optuna.Trial) -> float:
+        """Optuna objective: mean validation loss of the sampled configuration.
 
-        # calcualte mean
-        loss_mean_val = np.mean(list_loss_val)
-        accuracy_mean_val = np.mean(list_accuracy_val)
+        Args:
+            trial: Current Optuna trial.
 
-        return loss_mean_val, accuracy_mean_val
+        Returns:
+            Mean validation loss.
+        """
+        params = suggest_hyperparameters(trial, self.llm.name_data)
+        data_cfg, train_cfg = apply_hyperparameters(params, self.data_cfg, self.train_cfg)
+        loss, _ = self.cv(data_cfg, train_cfg, trial)
+        return loss
 
+    def load_study(self) -> optuna.Study:
+        """Create the study or load it from the database.
 
-def objective(trial: optuna.trial.Trial):
-
-    # suggest the parameters with search space
-    lora_r = trial.suggest_int("lora_r", low=4, high=256, step=1)
-    lora_alpha = trial.suggest_int("lora_alpha", low=4, high=128, step=1)
-    lora_dropout = trial.suggest_float("lora_dropout", low=0.05, high=1, step=0.01)
-    normalize = trial.suggest_categorical("normalize", choices=[True, False])
-    learning_rate = trial.suggest_float("learning_rate", low=1e-5, high=1e-2, step=1e-5)
-
-    # conditional hyperparmameters
-    name_feature = (
-        trial.suggest_categorical("name_feature", choices=[True, False])
-        if name_data == "HST"
-        else False
-    )
-
-    # init cv
-    cv_run = CrossValidation(
-        seed=seed,
-        name_data=name_data,
-    )
-
-    # run cross validation
-    loss_val, accuracy_val = cv_run.cv(
-        lora_r=lora_r,
-        lora_alpha=lora_alpha,
-        lora_dropout=lora_dropout,
-        extracted_label=extracted_label,
-        normalize=normalize,
-        downsampling_n_instances=downsampling_n_instances,
-        downsampling_n_instances_train=downsampling_n_instances_train,
-        downsampling_n_instances_test=downsampling_n_instances_test,
-        name_feature=name_feature,
-        save_data=save_data,
-        quantized=quantized,
-        batch_size=batch_size,
-        gradient_accumulation_steps=gradient_accumulation_steps,
-        learning_rate=learning_rate,
-        max_new_tokens=max_new_tokens,
-        save_model=save_model,
-        epochs=epochs,
-        trial=trial,
-        n_splits=n_splits,
-        hpo=hpo,
-    )
-
-    return loss_val
-
-
-# run this script
-if __name__ == "__main__":
-
-    # hpo argument argparse
-    parser = argparse.ArgumentParser(description="Choose data name, to perform HPO")
-    parser.add_argument(
-        "-d",
-        "--data_name",
-        type=str,
-        help="choose data name between 'HST' or 'TEP', default is 'HST'",
-        choices=["HST", "TEP"],
-        default="HST",
-    )
-
-    args = parser.parse_args()
-
-    # set data name
-    if args.data_name == "HST":
-        name_data = "HST"
-    elif args.data_name == "TEP":
-        name_data = "TEP"
-    print("name_data:", name_data)
-
-    # fix hyperparameters for hpo
-    seed = 1998
-    n_trials = 100
-    extracted_label = None if name_data == "HST" else [0, 1, 4, 5]
-    downsampling_n_instances = 300 if name_data == "HST" else None
-    downsampling_n_instances_train = 400 if name_data == "TEP" else None
-    downsampling_n_instances_test = 160 if name_data == "TEP" else None
-    quantized = True
-    batch_size = 1
-    gradient_accumulation_steps = 1
-    max_new_tokens = 5
-    save_model = False
-    epochs = 20
-    n_splits = 5
-    seed = 1998
-    save_data = False
-    hpo = True
-
-    # path to sqlite database
-    path_models_directory = os.path.dirname(os.path.abspath(__file__))
-    path_hpo_name_data_directory = os.path.join(path_models_directory, "hpo", name_data)
-    os.makedirs(path_hpo_name_data_directory, exist_ok=True)
-    db_hpo = "hpo.db"
-    path_db_hpo = os.path.join(path_hpo_name_data_directory, db_hpo)
-    db_hpo_sqlite = f"sqlite:///{path_db_hpo}"
-
-    # path csv optuna
-    path_csv_hpo = os.path.join(path_hpo_name_data_directory, f"hpo_{name_data}.csv")
-
-    # sampler and pruner in optuna
-    sampler = optuna.samplers.TPESampler(seed=seed)
-    pruner = optuna.pruners.MedianPruner()
-    study_name = f"hpo_{name_data}"
-
-    # create or load a exist study
-    study = optuna.create_study(
-        direction="minimize",
-        study_name=study_name,
-        storage=db_hpo_sqlite,
-        load_if_exists=True,
-        sampler=sampler,
-        pruner=pruner,
-    )
-
-    # export db optuna to csv
-    df_trials = study.trials_dataframe()
-    df_trials.to_csv(path_csv_hpo, index=False)
-
-    # run trials if number of successed trials < n_trials
-    complete_trials = study.get_trials(
-        deepcopy=False,
-        states=[optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED],
-    )
-    if len(complete_trials) < n_trials:
-
-        # check if the last trial is failed
-        if len(complete_trials) > 0 and study.trials[-1].state in [
-            optuna.trial.TrialState.FAIL,
-            optuna.trial.TrialState.RUNNING,
-        ]:
-            failed_trial_params = study.trials[-1].params
-            study.enqueue_trial(failed_trial_params)
-
-        # run trials
-        study.optimize(objective, n_trials=n_trials)
-
-    else:
-        pruned_trials = study.get_trials(
-            deepcopy=False, states=[optuna.trial.TrialState.PRUNED]
-        )
-        complete_trials = study.get_trials(
-            deepcopy=False, states=[optuna.trial.TrialState.COMPLETE]
-        )
-        print("Study statistics: ")
-        print("  Number of finished trials: ", len(study.trials))
-        print("  Number of pruned trials: ", len(pruned_trials))
-        print("  Number of complete trials: ", len(complete_trials))
-
-        best_trial_score = study.best_trial
-        best_trial_params = best_trial_score.params
-
-        print("  Value: ", best_trial_score.value)
-
-        print("  Params: ")
-        for key, value in best_trial_params.items():
-            print("    {}: {}".format(key, value))
-
-        # apply final best trial
-        cv = CrossValidation(
-            seed=seed,
-            name_data=name_data,
+        Returns:
+            The study, minimizing the validation loss.
+        """
+        return optuna.create_study(
+            direction="minimize",
+            study_name=self.study_name,
+            storage=self.storage,
+            load_if_exists=True,
+            sampler=optuna.samplers.TPESampler(seed=self.seed),
+            pruner=optuna.pruners.MedianPruner(),
         )
 
-        metrics_test = cv.classification(
-            lora_r=best_trial_params["lora_r"],
-            lora_alpha=best_trial_params["lora_alpha"],
-            lora_dropout=best_trial_params["lora_dropout"],
-            extracted_label=extracted_label,
-            normalize=best_trial_params["normalize"],
-            downsampling_n_instances=downsampling_n_instances,
-            downsampling_n_instances_train=downsampling_n_instances_train,
-            downsampling_n_instances_test=downsampling_n_instances_test,
-            name_feature=(
-                best_trial_params["name_feature"] if name_data == "HST" else False
-            ),
-            save_data=save_data,
-            quantized=quantized,
-            batch_size=batch_size,
-            gradient_accumulation_steps=gradient_accumulation_steps,
-            learning_rate=best_trial_params["learning_rate"],
-            max_new_tokens=max_new_tokens,
-            save_model=True,
-            epochs=epochs,
-            trial=None,
-            n_splits=None,
-            index_split=None,
-            hpo=False,
-        )
+    def optimize(self, n_trials: int) -> optuna.Study:
+        """Run trials until ``n_trials`` are complete or pruned.
 
-        # report the final test metrics
-        for key, value in metrics_test.items():
-            print(f"{key}: {value}")
+        If the previous run crashed or was killed during a trial, that trial's
+        parameters are queued again first. All trials are exported to CSV.
+
+        Args:
+            n_trials: Number of finished trials to reach.
+
+        Returns:
+            The study.
+        """
+        study = self.load_study()
+        finished = study.get_trials(
+            deepcopy=False, states=(TrialState.COMPLETE, TrialState.PRUNED)
+        )
+        n_remaining = n_trials - len(finished)
+
+        if n_remaining > 0:
+            last = study.trials[-1] if study.trials else None
+            if finished and last.state in (TrialState.FAIL, TrialState.RUNNING):
+                study.enqueue_trial(last.params)
+            study.optimize(self.objective, n_trials=n_remaining)
+
+        study.trials_dataframe().to_csv(self.path_csv, index=False)
+        self.print_summary(study)
+        return study
+
+    @staticmethod
+    def print_summary(study: optuna.Study) -> None:
+        """Print trial counts and the best trial.
+
+        Args:
+            study: Study to summarise.
+        """
+        pruned = study.get_trials(deepcopy=False, states=(TrialState.PRUNED,))
+        complete = study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,))
+        print("Study statistics:")
+        print(f"  Number of finished trials: {len(study.trials)}")
+        print(f"  Number of pruned trials: {len(pruned)}")
+        print(f"  Number of complete trials: {len(complete)}")
+
+        if complete:
+            print(f"  Best value: {study.best_value}")
+            print("  Best params:")
+            for key, value in study.best_params.items():
+                print(f"    {key}: {value}")

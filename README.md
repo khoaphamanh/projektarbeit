@@ -1,21 +1,21 @@
-# An Empirical Analysis of Fine-Tuning LargeLanguage Models for Predictive Maintenance
+# An Empirical Analysis of Fine-Tuning Large Language Models for Predictive Maintenance
 In this project, we will use large language models (LLMs) for classification tasks in the field of predictive maintenance. The project is inspired by and based on the paper [Empirical study on fine-tuning pre-trained large language models for fault diagnosis of complex systems](https://www.sciencedirect.com/science/article/abs/pii/S095183202400454X) [1].
 
 ## Datasets
 The data used in this work is tabular. Each row corresponds to an instance, and the columns store the associated features. We rely on two datasets in this project.
 
-### High speed train breaking system
+### High Speed Train (HST) Braking System
 The High Speed Train (HST) braking system dataset contains 22,368 tabular instances with 46 features in total: 15 continuous and 31 categorical. It has two labels, 0 (normal) and 1 (anomaly), and is highly imbalanced with 21,979 normal instances and only 389 anomalous ones. The original data can be downloaded from this [link](https://www2.ie.tsinghua.edu.cn/rrml/Resources.html), but the training scripts fetch it automatically so no manual download is required.
 
 ### Tennessee Eastman Process (TEP) Dataset
-The Tennessee Eastman Process (TEP) dataset is also tabular. It provides 21 labels in total, where label 0 denotes normal operation and labels 1 through 20 represent different faults. The training split contains 250,000 instances per label, while the test split offers 480,000 instances per label. This dataset is balanced and the features are explicitly named.The original data can be downloaded from this [link](https://www.kaggle.com/datasets/averkij/tennessee-eastman-process-simulation-dataset?resource=download)
+The Tennessee Eastman Process (TEP) dataset is also tabular. It provides 21 labels in total, where label 0 denotes normal operation and labels 1 through 20 represent different faults. The training split contains 250,000 instances per label, while the test split offers 480,000 instances per label. This dataset is balanced and the features are explicitly named. The original data can be downloaded from this [link](https://www.kaggle.com/datasets/averkij/tennessee-eastman-process-simulation-dataset?resource=download); it is also fetched automatically (the conversion from .RData needs R and `rpy2`).
 
 ## Preprocessing
 ### Downsampling
 Both datasets are large for LLM training, so we downsampled them to speed up experiments. For HST we keep 240 training instances and 60 test instances with balanced labels. For TEP we retain 400 training instances and 160 test instances, using only labels 0, 1, 4, and 5 in a balanced manner. This downsampling strategy follows paper [1].
 
 ### Normalization
-We standardize the features using z-score normalization.
+Optionally, the features are scaled to [0, 1] with min-max normalization, fitted on the training split. Whether to normalize is decided by the hyperparameter search.
 
 ### Convert to Text
 #### Tabular to Text
@@ -61,7 +61,7 @@ Tell me if the value of Y is 0 or 1. If feature setting_1 = 1, feature setting_2
 In this work we fine-tune [LLaMA 2](https://arxiv.org/abs/2307.09288) [2] in a supervised setting. We expect the model output to contain five tokens in total—two structural tokens ($[/INST]$ and $</s>$) plus the label token `Y`.
 However, the full model is too large to fine-tune directly, so we adopt [Quantized Low-Rank Adaptation](https://arxiv.org/abs/2305.14314) (Q-LoRA) [3] to update only a subset of parameters. We attach LoRA adapters to every layer in the network.
 
-## Hyperparameter Optimization Tunning
+## Hyperparameter Optimization
 We use the loss on the validation set as the objective function for selecting the best hyperparameters. The search covers:
 
 lora_r: dimension of trainable matrix
@@ -70,9 +70,11 @@ lora_alpha: alpha as scale factor in LoRA
 
 lora_dropout: drop out rate in LoRA
 
-normalize: should the input normalize with standardize
+normalize: whether to apply min-max normalization
 
 learning_rate: learning rate of the model
+
+name_feature: whether to write the feature names into the prompt (HST only)
 
 ## Result
 In this project we not only fine-tune an LLM but also compare it with other machine learning models
@@ -136,32 +138,59 @@ What should be Y?
 
 
 
-## Installations
-To get started, clone this repository to your local machine:
+## Installation
+Clone the repository:
 
 ```bash
-cd path/to/your/directory
-git git@github.com:khoaphamanh/projektarbeit.git
+git clone git@github.com:khoaphamanh/projektarbeit.git
 cd projektarbeit
 ```
 
-Next, you need to install Anaconda/Miniconda on your computer. After that, create a virtual environment and install the required frameworks using the following commands:
+Install Anaconda/Miniconda, then create and activate the environment (Linux with a CUDA GPU):
 
 ```bash
 conda env create -f environment.yml
-source activate projektarbeit
+conda activate projektarbeit
 ```
 
-To run the code for training LLM for HST data please run 
+Llama 2 is a gated model: request access on [Hugging Face](https://huggingface.co/meta-llama/Llama-2-7b-chat-hf) and log in with `huggingface-cli login`. Training metrics are logged to [Weights & Biases](https://wandb.ai) (`wandb login`, or `export WANDB_MODE=disabled`).
+
+## Usage
+`main.py` runs the whole process for one dataset:
 
 ```bash
-python models/cv.py -d HST
+python main.py -d HST
+python main.py -d TEP
 ```
 
-and for TEP please run
+The steps run in this order and can be selected with `--steps`:
+
+| Step | Description |
+|------|-------------|
+| `hpo` | Optuna search (100 trials, scored by 5-fold cross-validation). Resumes from `models/hpo/<data>/hpo.db` if interrupted. |
+| `train` | Fine-tunes with the best parameters on the full training set and evaluates on the test set. The LoRA adapter is saved to `models/results_<data>/`. |
+| `baselines` | Trains the classic ML models on the same split (Table 4.2). |
+| `explain` | Asks the fine-tuned model to classify a sample and explain its decision. |
 
 ```bash
-python models/cv.py -d TEP
+python main.py -d HST --steps train explain   # reuse a finished search
+python main.py -d TEP --n_trials 20           # shorter search
+```
+
+Datasets are downloaded to `data/HST` and `data/TEP` on first use.
+
+### Project structure
+```
+main.py                     entry point, runs all steps
+data/
+    download_data.py        downloads HST and TEP
+    analysis.py             loads the CSV files and describes them
+    preprocessing.py        downsampling, normalization, conversion to Llama 2 prompts
+models/
+    llm.py                  (Q)LoRA fine-tuning and evaluation of Llama 2
+    cv.py                   cross-validation and Optuna search
+    ml_models.py            classic ML baselines
+    explain_decision.py     asks the model to explain a prediction
 ```
 
 ## Conclusion

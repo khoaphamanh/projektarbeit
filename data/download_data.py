@@ -1,16 +1,20 @@
-import requests
-import zipfile
+"""Download the HST and TEP datasets and store them as CSV files."""
+
 import os
-import rpy2.robjects as robjects
-from rpy2.robjects import pandas2ri
+import zipfile
+from pathlib import Path
+
+import requests
 from tqdm import tqdm
 
-# name of the data
-name_hst = "HST"
-name_tep_dir = "TEP"
+DATA_DIR = Path(__file__).resolve().parent
 
-# name tep for each part of the data
-tep_list = [
+# Direct download links (Seafile, Leibniz University Hannover)
+URL_HST = "https://seafile.cloud.uni-hannover.de/f/23780066a22244899c94/?dl=1"
+URL_TEP = "https://seafile.cloud.uni-hannover.de/f/98107a4c284f481eb6c0/?dl=1"
+
+# CSV names of the TEP files, in the sorted order of the .RData files in the archive
+TEP_FILES = [
     "test_normal.csv",
     "train_normal.csv",
     "test_anomaly.csv",
@@ -18,140 +22,98 @@ tep_list = [
 ]
 
 
-# function to donwload directory as .zip file, und zip and save it as .csv from RData
-def download_and_extract_zip(url, output_path, tep_list=None):
+def download_file(url: str, output_path: Path, chunk_size: int = 1 << 20) -> None:
+    """Stream a file from ``url`` to ``output_path``.
 
-    # download zip directory
-    try:
-        # Send a request to the URL
-        response = requests.get(url, stream=True)
-        response.raise_for_status()  # Check if the request was successful
+    Args:
+        url: Direct download link.
+        output_path: Destination file.
+        chunk_size: Bytes written per chunk.
 
-        # Save the ZIP file temporarily
-        temp_zip_path = "temp_download.zip"
-        with open(temp_zip_path, "wb") as file:
-            for chunk in response.iter_content(chunk_size=8192):
+    Raises:
+        requests.HTTPError: If the server answers with an error status.
+    """
+    with requests.get(url, stream=True, timeout=60) as response:
+        response.raise_for_status()
+        with open(output_path, "wb") as file:
+            for chunk in response.iter_content(chunk_size=chunk_size):
                 file.write(chunk)
 
-        # Extract the contents of the ZIP file
-        with zipfile.ZipFile(temp_zip_path, "r") as zip_ref:
-            zip_ref.extractall(output_path)
 
-        print(f"ZIP directory downloaded and extracted successfully: {output_path}")
+def download_hst(data_dir: Path = DATA_DIR) -> None:
+    """Download the HST dataset to ``<data_dir>/HST/HST.csv`` if it is missing.
 
-        # Remove the temporary ZIP file
-        os.remove(temp_zip_path)
+    Args:
+        data_dir: Root directory of all datasets.
+    """
+    csv_path = Path(data_dir) / "HST" / "HST.csv"
+    if csv_path.exists():
+        print(f"{csv_path} is already downloaded")
+        return
 
-    except requests.exceptions.RequestException as e:
-        print(f"Failed to download ZIP file: {e}")
-    except zipfile.BadZipFile:
-        print(f"Failed to extract: Not a valid ZIP file")
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    download_file(URL_HST, csv_path)
+    print(f"Downloaded {csv_path}")
 
-    # list all files in folder TEP
-    r_data_path = sorted(
-        [os.path.join(output_path, i) for i in os.listdir(output_path) if "." in i]
+
+def download_tep(data_dir: Path = DATA_DIR) -> None:
+    """Download the TEP archive and convert its .RData files to CSV.
+
+    The archive holds four .RData files. They are converted one by one, in
+    sorted order, into the CSV names listed in ``TEP_FILES``. Requires ``rpy2``
+    and a working R installation.
+
+    Args:
+        data_dir: Root directory of all datasets.
+    """
+    tep_dir = Path(data_dir) / "TEP"
+    csv_paths = [tep_dir / name for name in TEP_FILES]
+    if all(path.exists() for path in csv_paths):
+        print(f"{tep_dir} is already downloaded")
+        return
+
+    # Only needed for the conversion
+    import rpy2.robjects as robjects
+    from rpy2.robjects import pandas2ri
+
+    # Download and extract the archive
+    tep_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = tep_dir / "download.zip"
+    download_file(URL_TEP, zip_path)
+    with zipfile.ZipFile(zip_path) as archive:
+        archive.extractall(tep_dir)
+    os.remove(zip_path)
+
+    # Convert every .RData file to CSV
+    pandas2ri.activate()
+    r_data_paths = sorted(
+        path for path in tep_dir.iterdir() if path.suffix.lower() in (".rdata", ".rda")
     )
-
-    for i, r_data in enumerate(tqdm(r_data_path, desc="Download data TEP")):
-
-        # Enable automatic conversion between R and pandas data frames
-        pandas2ri.activate()
-
-        # Load the .RData file
-        robjects.r["load"](r_data)
-
-        # List all objects in the R environment to find the data frame name
-        object_names = list(robjects.r.objects())
-
-        # Replace 'df' with the correct object name from object_names list if it is different
-        df_name = object_names[
-            i
-        ]  # Use the first object name or replace with the correct one if you know it
-        df = robjects.r[df_name]
-
-        # Convert to a pandas DataFrame
-        df = pandas2ri.rpy2py(df)
-
-        # Save the pandas DataFrame to CSV
-        tep_data_csv_path = tep_list[i]
-        df.to_csv(tep_data_csv_path, index=False)
-
-        # remove rdata
-        os.remove(r_data)
-
-        print(f"CSV file downloaded successfully: {tep_data_csv_path}")
-
-
-# function to download .csv file given url
-def download_file(url, output_path):
-    try:
-        response = requests.get(url)
-        response.raise_for_status()  # Check if the request was successful
-
-        with open(output_path, "wb") as file:
-            file.write(response.content)
-
-        print(f"CSV file downloaded successfully: {output_path}")
-    except requests.exceptions.RequestException as e:
-        print(f"Failed to download CSV file: {e}")
-
-
-def download_data_convert_csv(name_data, url=None, tep_list=None):
-
-    # data directory
-    data_dir_path = os.path.dirname(os.path.abspath(__file__))
-
-    # Full path to the data (csv file or directory)
-    name_data_path = os.path.join(data_dir_path, name_data)
-
-    # check data tep in .csv
-    if tep_list is not None:
-        tep_list = [os.path.join(data_dir_path, name_data_path, i) for i in tep_list]
-        tep_list_check = [os.path.exists(i) for i in tep_list]
-
-    # Check if the path exists
-    if not os.path.exists(name_data_path):
-
-        # If it doesn't exist, determine whether it's a file or a directory
-        # for HST data
-        if tep_list is None:
-            os.makedirs(name_data_path, exist_ok=True)
-            name_data_path = os.path.join(name_data_path, "{}.csv".format(name_data))
-            download_file(url=url, output_path=name_data_path)
-        else:
-            # If it's not a CSV, assume it's a ZIP file to be extracted as a directory
-            download_and_extract_zip(
-                url=url, output_path=name_data_path, tep_list=tep_list
-            )
-
-    elif (
-        os.path.exists(name_data_path)
-        and tep_list is not None
-        and not all(tep_list_check)
+    for r_data_path, csv_path in tqdm(
+        zip(r_data_paths, csv_paths), total=len(csv_paths), desc="Convert TEP"
     ):
-        download_and_extract_zip(url=url, output_path=name_data_path, tep_list=tep_list)
+        object_names = robjects.r["load"](str(r_data_path))  # names of loaded objects
+        df = pandas2ri.rpy2py(robjects.r[str(object_names[0])])
+        df.to_csv(csv_path, index=False)
 
+        robjects.r("rm(list = ls())")  # free R memory
+        os.remove(r_data_path)
+        print(f"Converted {r_data_path.name} -> {csv_path}")
+
+
+def download_data(name_data: str, data_dir: Path = DATA_DIR) -> None:
+    """Download one dataset if it is not available yet.
+
+    Args:
+        name_data: ``"HST"`` or ``"TEP"``.
+        data_dir: Root directory of all datasets.
+
+    Raises:
+        ValueError: If ``name_data`` is unknown.
+    """
+    if name_data == "HST":
+        download_hst(data_dir)
+    elif name_data == "TEP":
+        download_tep(data_dir)
     else:
-        # for HST data
-        if tep_list is None:
-            print(f"{name_data_path} is already downloaded")
-
-        elif tep_list is not None:
-            for i in tep_list:
-                print(f"{i} is already downloaded")
-
-
-# download data HST and TEP
-print("check if data downloaded")
-
-# link hst (direct download from seafile)
-url_hst = "https://seafile.cloud.uni-hannover.de/f/23780066a22244899c94/?dl=1"
-download_data_convert_csv(
-    name_data=name_hst,
-    url=url_hst,
-)
-
-# link TEP (direct download from seafile)
-url_tep = "https://seafile.cloud.uni-hannover.de/f/98107a4c284f481eb6c0/?dl=1"
-download_data_convert_csv(name_data=name_tep_dir, url=url_tep, tep_list=tep_list)
-print()
+        raise ValueError(f"Unknown dataset {name_data!r}, choose 'HST' or 'TEP'")

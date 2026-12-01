@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# OS / editor / tooling (private, machine specific)
+.DS_Store
+.vscode/
+.idea/
+.claude/
+
+# Secrets and local config
+.env
+.env.*
+*.key
+
+# Downloaded datasets (re-created by data/download_data.py)
+data/HST/
+data/TEP/
+*.RData
+*.rda
+
+# Learning material that is not part of the project (Llama 2 fine-tuning tutorial and its outputs)
+tutorial/
+/results/
+/Llama-2-7b-chat-finetune/
+
+# Local-only CPU smoke test of the pipeline
+tests/
+
+# Cluster job scripts and their logs (contain user names, mail addresses, absolute paths)
+run_*.sh
+*.sbatch
+slurm-*.out
+out_*.txt
+*.log
+
+# Experiment outputs
+models/hpo/
+models/results_*/
+wandb/
+checkpoint-*/
+*.safetensors
+*.ckpt
+*.pt
